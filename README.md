@@ -16,15 +16,13 @@ This project began on 19 September 2026, based on the instructions provided (to 
 
 Commit Update 218, 2026-11-29 10:20 UTC. Specification edition 2026.112901. The repository is kept as a single commit that each update replaces, so this line, rather than the history, says when that last happened; the edition, recorded in [spec/README.md](spec/README.md), changes only when the specification does.
 
-The language specification is available [here](https://github.com/strawberry9/CobaltC/tree/main/spec)
+NOTE: The [language specification](https://github.com/strawberry9/CobaltC/tree/main/spec) is intentionally designed by AI for AI consumption rather than human consumption. For human consumption, a [plain prose overview of the specification](spec/OVERVIEW.md) is available.
 
-NOTE: The language specification is intentionally designed by AI for AI consumption rather than human consumption. For human consumption, a plain prose overview of the specification is available in [spec/OVERVIEW.md](spec/OVERVIEW.md).
-
-In most cases, the best place to begin learning is the language guide and reference, which is available [here](https://strawberry9.github.io/the-wrong-memory/Appendix_06.html); its source is primarily from `htmlguide/index.html` in this repository, regenerated from `htmlguide/generator/` (every example in it is checked against both the interpreter and the compiler).
+In most cases, the best place to begin learning is the [language guide and reference](https://strawberry9.github.io/the-wrong-memory/Appendix_06.html); its source is primarily from `htmlguide/index.html` in this repository, regenerated from `htmlguide/generator/` (every example in it is checked against both the interpreter and the compiler).
 
 The language guide is dynamically updated as soon as new language clarifications and/or capabilities arrive.
 
-The CobaltC Programming Language Book is also a useful introduction to the language, and is available [here](https://strawberry9.github.io/CobaltC)
+The [CobaltC Programming Language Book](https://strawberry9.github.io/CobaltC) is also a useful introduction to the language.
 
 Another good way to begin learning CobaltC is by viewing the many showcase examples (see further below - `showcase/README.md` describes them all).
 
