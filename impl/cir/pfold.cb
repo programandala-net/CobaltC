@@ -1,0 +1,1869 @@
+// Values as nodes, stage 2: single-use temporaries folded (D-0342's
+// follow-on; D-0344 §2.10). A declaration with
+// an initialiser, `T t = E;`, whose name the rest of its block reads exactly
+// once, by a later statement J of the same block, with nothing between that
+// could change what E reads or reorder a fault, a location or a side effect,
+// goes: E is written in J in the name's place. The last pass over a body's
+// nodes (`gen::node_passes`), after its scopes are final.
+//
+// By what E is (its value's flags, `values.cb`, where its place built it; the
+// tokens of its text otherwise, and the stricter of the two):
+//   A, still: constants and locals that only an assignment naming them can
+//      change (a scalar, a pointer, an aggregate without an array, never
+//      under `&`). No statement between and J (but as its own target)
+//      assigns one of them; anything else may stand between.
+//   B, reads memory, calls nothing: between, only declarations, assignments
+//      to still locals, block lines, jumps out and location stores, none of
+//      them a call or a store through memory; J calls at most its own callee.
+//   C, calls (or divides, or is a statement expression): only past still
+//      declarations, into a J that calls at most one program function,
+//      reads no memory and no name a call could change, and not as a runtime
+//      entry's argument (some are macros that drop their arguments).
+// No label between. The C type stays: E goes in as `((T)(E))` where its type
+// is not evidently `T`; an aggregate never needs one. When in doubt the
+// declaration stays.
+
+import std;
+import proto;
+import values;
+
+// Which tiers fold (`FT_…`), as the stage levels leave them on.
+export const u8 FT_A = 1;
+export const u8 FT_B = 2;
+export const u8 FT_C = 4;
+
+// The tiers built so far (each tier its own step): the stage levels switch
+// off what this leaves on.
+export fn fold_tier_mask() : u8
+{
+    FT_A | FT_B | FT_C
+}
+
+// What the fold did to one body.
+export struct FoldStats
+{
+    export usize folded;
+    export usize a;
+    export usize b;
+    export usize c;
+}
+
+export fn fold_stats_new() : FoldStats
+{
+    FoldStats { .folded = 0, .a = 0, .b = 0, .c = 0 }
+}
+
+// A token of a statement's text: `[s, e)`, its kind.
+struct Tok
+{
+    u32 s;
+    u32 e;
+    // An operator's bytes, the first in the low byte (`OP_…`); 0 for any
+    // other token.
+    u32 op;
+    u8 k;
+}
+
+const u32 OP_LP = 40;
+const u32 OP_RP = 41;
+const u32 OP_LB = 91;
+const u32 OP_RB = 93;
+const u32 OP_LC = 123;
+const u32 OP_DOT = 46;
+const u32 OP_STAR = 42;
+const u32 OP_AMP = 38;
+const u32 OP_SLASH = 47;
+const u32 OP_PCT = 37;
+const u32 OP_SEMI = 59;
+const u32 OP_EQ = 61;
+const u32 OP_ARROW = 15917;
+const u32 OP_INC = 11051;
+const u32 OP_DEC = 11565;
+
+// `=`, `+=`, ..., `<<=`, `>>=`.
+fn assign_code(u32 c) : bool
+{
+    c == OP_EQ || c == 15659 || c == 15661 || c == 15658 || c == 15663 || c == 15653 || c == 15654 || c == 15740
+        || c == 15710 || c == 4013116 || c == 4013630
+}
+
+const u8 TK_ID = 0;
+const u8 TK_NUM = 1;
+const u8 TK_STR = 2;
+const u8 TK_OP = 3;
+
+fn idb(u8 c) : bool
+{
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+fn lex(StringView t) : Vec<Tok>
+{
+    Vec<Tok> out = Vec::new();
+    slice<u8, shared> b = StringView::as_bytes(t);
+    usize n = slice_len(b);
+    usize i = 0;
+    while (i < n)
+    {
+        u8 c = b[i];
+        if (c == b' ' || c == b'\t' || c == b'\n' || c == b'\r')
+        {
+            i += 1;
+            continue;
+        }
+        usize s = i;
+        if (c == b'/' && i + 1 < n && b[i + 1] == b'*')
+        {
+            i += 2;
+            while (i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/'))
+            {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if (c == b'"' || c == b'\'')
+        {
+            i += 1;
+            while (i < n && b[i] != c)
+            {
+                i += if (b[i] == b'\\') { 2 } else { 1 };
+            }
+            i += 1;
+            if (i > n)
+            {
+                i = n;
+            }
+            Vec::push(&mut out, Tok { .s = narrow<u32>(s), .e = narrow<u32>(i), .op = 0, .k = TK_STR });
+            continue;
+        }
+        if ((c >= b'0' && c <= b'9') || (c == b'.' && i + 1 < n && b[i + 1] >= b'0' && b[i + 1] <= b'9'))
+        {
+            i += 1;
+            while (i < n && (idb(b[i]) || b[i] == b'.' || ((b[i] == b'-' || b[i] == b'+') && (b[i - 1] == b'e' || b[i - 1] == b'E' || b[i - 1] == b'p' || b[i - 1] == b'P'))))
+            {
+                i += 1;
+            }
+            Vec::push(&mut out, Tok { .s = narrow<u32>(s), .e = narrow<u32>(i), .op = 0, .k = TK_NUM });
+            continue;
+        }
+        if ((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_')
+        {
+            i += 1;
+            while (i < n)
+            {
+                u8 d = b[i];
+                if (!((d >= b'a' && d <= b'z') || (d >= b'A' && d <= b'Z') || (d >= b'0' && d <= b'9') || d == b'_'))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            Vec::push(&mut out, Tok { .s = narrow<u32>(s), .e = narrow<u32>(i), .op = 0, .k = TK_ID });
+            continue;
+        }
+        // Operators: the three- and two-byte ones first.
+        usize w = 1;
+        if (i + 2 < n && ((c == b'<' && b[i + 1] == b'<' && b[i + 2] == b'=') || (c == b'>' && b[i + 1] == b'>' && b[i + 2] == b'=')))
+        {
+            w = 3;
+        }
+        else if (i + 1 < n)
+        {
+            u8 d = b[i + 1];
+            bool two = (c == b'-' && (d == b'>' || d == b'-' || d == b'='))
+                || (c == b'+' && (d == b'+' || d == b'='))
+                || (c == b'<' && (d == b'<' || d == b'='))
+                || (c == b'>' && (d == b'>' || d == b'='))
+                || ((c == b'=' || c == b'!' || c == b'*' || c == b'/' || c == b'%' || c == b'^') && d == b'=')
+                || (c == b'&' && (d == b'&' || d == b'='))
+                || (c == b'|' && (d == b'|' || d == b'='));
+            if (two)
+            {
+                w = 2;
+            }
+        }
+        u32 code = widen<u32>(c);
+        if (w > 1)
+        {
+            code = code | (widen<u32>(b[i + 1]) << 8);
+        }
+        if (w > 2)
+        {
+            code = code | (widen<u32>(b[i + 2]) << 16);
+        }
+        i += w;
+        Vec::push(&mut out, Tok { .s = narrow<u32>(s), .e = narrow<u32>(i), .op = code, .k = TK_OP });
+    }
+    out
+}
+
+fn tx(StringView t, ref<Tok, shared> k) : StringView from t
+{
+    &t[widen<usize>(k.s)..widen<usize>(k.e)]
+}
+
+fn keyword(StringView s) : bool
+{
+    // No keyword ends in a digit or is longer than 13 bytes (a local's or a
+    // temporary's name mostly does); the rest by length and first byte.
+    slice<u8, shared> kb = StringView::as_bytes(s);
+    usize kn = slice_len(kb);
+    if (kn < 2 || kn > 13 || (kb[kn - 1] >= b'0' && kb[kn - 1] <= b'9'))
+    {
+        return false;
+    }
+    u8 c = kb[0];
+    if (kn == 2)
+    {
+        return s == "if" || s == "do";
+    }
+    if (kn == 3)
+    {
+        return (c == b'f' && s == "for") || (c == b'i' && s == "int");
+    }
+    if (kn == 4)
+    {
+        return (c == b'e' && (s == "else" || s == "enum")) || (c == b'c' && (s == "case" || s == "char")) || (c == b'g' && s == "goto")
+            || (c == b'v' && s == "void") || (c == b'l' && s == "long");
+    }
+    if (kn == 5)
+    {
+        return (c == b'w' && s == "while") || (c == b'b' && s == "break") || (c == b'u' && s == "union") || (c == b'c' && s == "const")
+            || (c == b's' && s == "short") || (c == b'f' && s == "float") || (c == b'_' && s == "_Bool");
+    }
+    if (kn == 6)
+    {
+        return (c == b's' && (s == "switch" || s == "sizeof" || s == "struct" || s == "static" || s == "signed")) || (c == b'r' && s == "return")
+            || (c == b'd' && s == "double") || (c == b't' && s == "typeof") || (c == b'i' && s == "inline") || (c == b'e' && s == "extern");
+    }
+    if (kn == 7)
+    {
+        return c == b'd' && s == "default";
+    }
+    if (kn == 8)
+    {
+        return (c == b'c' && s == "continue") || (c == b'v' && s == "volatile") || (c == b'u' && s == "unsigned") || (c == b'o' && s == "offsetof")
+            || (c == b'_' && s == "_Alignof") || (c == b'r' && s == "register");
+    }
+    if (kn == 10)
+    {
+        return s == "__typeof__";
+    }
+    kn == 13 && s == "__attribute__"
+}
+
+fn not_call(StringView s) : bool
+{
+    s == "if" || s == "for" || s == "while" || s == "switch" || s == "return" || s == "sizeof" || s == "offsetof"
+        || s == "_Alignof" || s == "__typeof__" || s == "typeof" || s == "__attribute__"
+}
+
+fn scalar_word(StringView w) : bool
+{
+    w == "uint8_t" || w == "uint16_t" || w == "uint32_t" || w == "uint64_t" || w == "int8_t" || w == "int16_t"
+        || w == "int32_t" || w == "int64_t" || w == "cb_u128" || w == "cb_i128" || w == "double" || w == "float"
+        || w == "uintptr_t" || w == "intptr_t" || w == "size_t" || w == "int" || w == "char" || w == "unsigned"
+        || w == "long" || w == "_Bool" || w == "const"
+}
+
+// Calls that write no memory of the program before they return (a fault
+// does not return).
+fn no_write(StringView s) : bool
+{
+    s == "__builtin_add_overflow" || s == "__builtin_sub_overflow" || s == "__builtin_mul_overflow"
+        || s == "__builtin_expect" || s == "cb_fault" || s == "cb_fault_index" || s == "cb_fault_range"
+        || s == "cb_fault_arith" || s == "cb_fault_arith_r" || s == "cb_fault_arith_c" || s == "cb_fault_op"
+        || s == "cb_fault_narrow" || s == "cb_fault_to_int" || s == "cb_fault_msg"
+}
+
+// What a statement's tokens `[lo, hi)` say: the names read in it (and where),
+// those it may write, those under `&`, its calls.
+struct Facts
+{
+    // The names read, those called and the calls, as their tokens' indexes
+    // (the text and tokens they were read from give the names).
+    Vec<usize> name_at;
+    Vec<usize> called;
+    Vec<usize> calls;
+    Vec<String> written;
+    Vec<String> addr;
+    bool assigns;
+    bool mem;
+    bool div;
+    bool stmt_expr;
+}
+
+fn vhas(ref<Vec<String>, shared> v, StringView s) : bool
+{
+    foreach (x in v)
+    {
+        if (*x == s)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn facts_of(StringView t, ref<Vec<Tok>, shared> toks, usize lo, usize hi) : Facts
+{
+    Facts f = Facts {
+        .name_at = Vec::new(),
+        .called = Vec::new(),
+        .calls = Vec::new(),
+        .written = Vec::new(),
+        .addr = Vec::new(),
+        .assigns = false,
+        .mem = false,
+        .div = false,
+        .stmt_expr = false,
+    };
+    usize n = hi;
+    for (usize q = lo; q < n; q += 1)
+    {
+        u8 k = toks[q].k;
+        if (k == TK_OP)
+        {
+            u32 o = toks[q].op;
+            if (assign_code(o) || o == OP_INC || o == OP_DEC)
+            {
+                f.assigns = true;
+                if ((o == OP_INC || o == OP_DEC) && q + 1 < n)
+                {
+                    usize r = q + 1;
+                    while (r < n && toks[r].op == OP_LP)
+                    {
+                        r += 1;
+                    }
+                    if (r < n && toks[r].k == TK_ID)
+                    {
+                        Vec::push(&mut f.written, String::copy(tx(t, &toks[r])));
+                    }
+                }
+            }
+            else if (o == OP_AMP)
+            {
+                usize r = q + 1;
+                while (r < n && toks[r].op == OP_LP)
+                {
+                    r += 1;
+                }
+                if (r < n && toks[r].k == TK_ID && !keyword(tx(t, &toks[r])))
+                {
+                    Vec::push(&mut f.addr, String::copy(tx(t, &toks[r])));
+                }
+            }
+            else if (o == OP_STAR)
+            {
+                if (!(q + 1 < n && (toks[q + 1].op == OP_RP || toks[q + 1].op == OP_STAR)))
+                {
+                    f.mem = true;
+                }
+            }
+            else if (o == OP_ARROW || o == OP_LB)
+            {
+                f.mem = true;
+            }
+            else if (o == OP_SLASH || o == OP_PCT)
+            {
+                f.div = true;
+            }
+            else if (o == OP_LC)
+            {
+                if (q > lo && toks[q - 1].op == OP_LP)
+                {
+                    f.stmt_expr = true;
+                }
+            }
+            continue;
+        }
+        if (k != TK_ID)
+        {
+            continue;
+        }
+        if (q > lo && (toks[q - 1].op == OP_DOT || toks[q - 1].op == OP_ARROW))
+        {
+            continue;
+        }
+        StringView s = tx(t, &toks[q]);
+        if (keyword(s))
+        {
+            continue;
+        }
+        if (q + 1 < n && toks[q + 1].op == OP_LP)
+        {
+            if (!not_call(s))
+            {
+                Vec::push(&mut f.calls, q);
+            }
+            Vec::push(&mut f.called, q);
+            continue;
+        }
+        Vec::push(&mut f.name_at, q);
+        // Written: the name, the rest of its postfix chain, then an
+        // assignment.
+        usize r = q + 1;
+        while (r < n)
+        {
+            u32 u = toks[r].op;
+            if (u == OP_RP)
+            {
+                r += 1;
+            }
+            else if ((u == OP_DOT || u == OP_ARROW) && r + 1 < n)
+            {
+                r += 2;
+            }
+            else if (u == OP_LB)
+            {
+                i32 d = 0;
+                while (r < n)
+                {
+                    u32 v = toks[r].op;
+                    if (v == OP_LB)
+                    {
+                        d += 1;
+                    }
+                    else if (v == OP_RB)
+                    {
+                        d -= 1;
+                        if (d == 0)
+                        {
+                            break;
+                        }
+                    }
+                    r += 1;
+                }
+                r += 1;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (r < n && (assign_code(toks[r].op) || toks[r].op == OP_INC || toks[r].op == OP_DEC))
+        {
+            Vec::push(&mut f.written, String::copy(s));
+        }
+    }
+    f
+}
+
+// The statement's own ` = `: the first `=` outside brackets.
+fn top_assign(StringView t, ref<Vec<Tok>, shared> toks) : Option<usize>
+{
+    i32 d = 0;
+    for (usize q = 0; q < Vec::len(toks); q += 1)
+    {
+        if (toks[q].k != TK_OP)
+        {
+            continue;
+        }
+        u32 s = toks[q].op;
+        if (s == OP_LP || s == OP_LB || s == OP_LC)
+        {
+            d += 1;
+        }
+        else if (s == OP_RP || s == OP_RB || s == 125)
+        {
+            d -= 1;
+        }
+        else if (s == OP_EQ && d == 0)
+        {
+            return Some(q);
+        }
+    }
+    None
+}
+
+// The token that closes the bracket at `q` (`hi` if none).
+fn matching(StringView t, ref<Vec<Tok>, shared> toks, usize q, usize hi) : usize
+{
+    i32 d = 0;
+    for (usize r = q; r < hi; r += 1)
+    {
+        if (toks[r].k != TK_OP)
+        {
+            continue;
+        }
+        u32 s = toks[r].op;
+        if (s == OP_LP || s == OP_LB || s == OP_LC)
+        {
+            d += 1;
+        }
+        else if (s == OP_RP || s == OP_RB || s == 125)
+        {
+            d -= 1;
+            if (d == 0)
+            {
+                return r;
+            }
+        }
+    }
+    hi
+}
+
+// Whether `v` is one call, `NAME(...)`, and nothing after it.
+fn exact_call(StringView v) : bool
+{
+    slice<u8, shared> b = StringView::as_bytes(v);
+    usize n = slice_len(b);
+    usize k = 0;
+    if (n == 0 || !(idb(b[0]) && !(b[0] >= b'0' && b[0] <= b'9')))
+    {
+        return false;
+    }
+    while (k < n && idb(b[k]))
+    {
+        k += 1;
+    }
+    if (k >= n || b[k] != b'(')
+    {
+        return false;
+    }
+    i32 d = 0;
+    while (k < n)
+    {
+        u8 c = b[k];
+        if (c == b'"' || c == b'\'')
+        {
+            k += 1;
+            while (k < n && b[k] != c)
+            {
+                k += if (b[k] == b'\\') { 2 } else { 1 };
+            }
+        }
+        else if (c == b'(')
+        {
+            d += 1;
+        }
+        else if (c == b')')
+        {
+            d -= 1;
+            if (d == 0)
+            {
+                return k + 1 == n;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+// The class of a C type for stillness: `s` scalar, `p` pointer, `a` an
+// aggregate without an array, `x` anything else.
+fn type_class(StringView ty, ref<String, shared> types, ref<HashMap<String, bool>, exclusive> arrays) : u8
+{
+    StringView t = StringView::trim(ty);
+    if (StringView::ends_with(t, "*"))
+    {
+        return b'p';
+    }
+    bool all = true;
+    foreach (w in StringView::split(t, " "))
+    {
+        if (!scalar_word(w))
+        {
+            all = false;
+        }
+    }
+    if (all && StringView::len(t) > 0)
+    {
+        return b's';
+    }
+    if (t == "cb_str" || t == "cb_ref" || t == "cb_unit")
+    {
+        return b'a';
+    }
+    for (usize s = 0; s < 2; s += 1)
+    {
+        StringView pre = if (s == 0) { "struct " } else { "union " };
+        match (StringView::strip_prefix(t, pre))
+        {
+            Some(name) :
+            {
+                if (has_array(name, types, arrays, 0))
+                {
+                    return b'x';
+                }
+                return b'a';
+            },
+            None       : {},
+        }
+    }
+    b'x'
+}
+
+// Whether the struct or union `name` holds an array by value, at any depth
+// (`types`: the program's type definitions; unknown: yes).
+fn has_array(StringView name, ref<String, shared> types, ref<HashMap<String, bool>, exclusive> arrays, usize depth) : bool
+{
+    match (HashMap::get(arrays, name))
+    {
+        Some(v) : return *v,
+        None    : {},
+    }
+    if (depth > 16)
+    {
+        return true;
+    }
+    bool found = false;
+    bool answer = true;
+    foreach (l in StringView::lines(types))
+    {
+        StringView body = match (StringView::strip_prefix(l, "struct "))
+        {
+            Some(r) : r,
+            None : match (StringView::strip_prefix(l, "union "))
+            {
+                Some(r) : r,
+                None    : continue,
+            },
+        };
+        match (StringView::strip_prefix(body, name))
+        {
+            Some(rest) :
+            {
+                if (!StringView::starts_with(rest, " {"))
+                {
+                    continue;
+                }
+                found = true;
+                if (StringView::contains(rest, "["))
+                {
+                    answer = true;
+                    break;
+                }
+                answer = false;
+                // Each `struct NAME` or `union NAME` inside.
+                slice<u8, shared> b = StringView::as_bytes(rest);
+                usize n = slice_len(b);
+                usize i = 0;
+                while (i < n)
+                {
+                    StringView r2 = &rest[i..n];
+                    usize skip = 0;
+                    if (StringView::starts_with(r2, "struct "))
+                    {
+                        skip = 7;
+                    }
+                    else if (StringView::starts_with(r2, "union "))
+                    {
+                        skip = 6;
+                    }
+                    if (skip > 0 && (i == 0 || !idb(b[i - 1])))
+                    {
+                        usize s0 = i + skip;
+                        usize e0 = s0;
+                        while (e0 < n && idb(b[e0]))
+                        {
+                            e0 += 1;
+                        }
+                        if (e0 > s0 && has_array(&rest[s0..e0], types, arrays, depth + 1))
+                        {
+                            answer = true;
+                            break;
+                        }
+                        i = e0;
+                        continue;
+                    }
+                    i += 1;
+                }
+                break;
+            },
+            None       : {},
+        }
+    }
+    if (!found)
+    {
+        answer = true;
+    }
+    HashMap::insert(arrays, String::copy(name), answer);
+    answer
+}
+
+// One body's statements as the fold works on them.
+struct Work
+{
+    Vec<String> text;
+    Vec<usize> ind;
+    Vec<u8> kind;
+    Vec<bool> gone;
+    Vec<bool> changed;
+    Vec<usize> depth;
+    // Where each node's block ends (the first node after it at a lower
+    // depth), each node's facts, and by name the nodes that read it (once
+    // for each read), call it, or declare it, in order: the fold asks these
+    // in place of scanning the block (a body of thousands of statements).
+    Vec<usize> end;
+    Vec<Facts> facts;
+    Vec<Vec<Tok>> toks;
+    HashMap<String, Vec<usize>> reads;
+    HashMap<String, Vec<usize>> calls_of;
+    HashMap<String, Vec<usize>> decls_of;
+    // By name the nodes that may write it; and, under the key "", the labels,
+    // the nodes tier B may not move past, and those tier C may not.
+    HashMap<String, Vec<usize>> writes_of;
+    // Counts over the nodes not gone (Fenwick trees): labels, the nodes tier B
+    // may not move past, and those tier C may not.
+    Vec<i64> labels;
+    Vec<i64> bad_b;
+    Vec<i64> bad_c;
+}
+
+// The Fenwick tree `t` over the nodes: `delta` at node `i`.
+fn bit_add(ref<Vec<i64>, exclusive> t, usize i, i64 delta)
+{
+    usize k = i + 1;
+    while (k < Vec::len(t))
+    {
+        t[k] += delta;
+        k += k - (k & (k - 1));
+    }
+}
+
+// The sum of `t` over the nodes `[0, i)`.
+fn bit_prefix(ref<Vec<i64>, shared> t, usize i) : i64
+{
+    i64 sum = 0;
+    usize k = i;
+    while (k > 0)
+    {
+        sum += t[k];
+        k = k & (k - 1);
+    }
+    sum
+}
+
+// Whether `t` counts anything strictly between the nodes `lo` and `hi`.
+fn bit_any(ref<Vec<i64>, shared> t, usize lo, usize hi) : bool
+{
+    if (hi <= lo + 1)
+    {
+        return false;
+    }
+    bit_prefix(t, hi) - bit_prefix(t, lo + 1) > 0
+}
+
+// What a node is to a value moved past it: a label; a node tier B may not move
+// past (a call but a location store, a statement expression, a store through
+// memory, a line of no allowed kind); a node tier C may not (anything but a
+// declaration, or one with a still initialiser). The names it may write are in
+// its facts.
+struct Past
+{
+    bool label;
+    bool bad_b;
+    bool bad_c;
+}
+
+fn past_of(
+    StringView t,
+    u8 ik,
+    ref<Facts, shared> fi,
+    ref<Vec<Tok>, shared> itk,
+    ref<HashMap<String, String>, shared> ltypes,
+    ref<HashSet<String>, shared> twice,
+    ref<HashSet<String>, shared> addressed,
+    ref<String, shared> types,
+    ref<HashMap<String, bool>, exclusive> arrays,
+) : Past
+{
+    if (ik == PK_LABEL || is_label_text(t))
+    {
+        return Past { .label = true, .bad_b = true, .bad_c = true };
+    }
+    if (ik == PK_NOTE || StringView::len(t) == 0 || StringView::starts_with(t, "#"))
+    {
+        return Past { .label = false, .bad_b = false, .bad_c = false };
+    }
+    // Tier B.
+    bool bad_b = true;
+    bool at_only = ik == PK_CALL && StringView::starts_with(t, "cb_at(");
+    if (!((Vec::len(&fi.calls) > 0 && !at_only) || fi.stmt_expr))
+    {
+        bool barrier = ik == PK_DECL || ik == PK_DECL_INIT || ik == PK_BLOCK || ik == PK_CLOSE || ik == PK_ELSE
+            || ik == PK_LOOP || ik == PK_BREAK || ik == PK_CONTINUE || ik == PK_GOTO || ik == PK_IF
+            || ik == PK_ELSE_IF || ik == PK_IF_JUMP || ik == PK_CALL;
+        if (barrier)
+        {
+            bool stores = if (ik == PK_DECL_INIT)
+            {
+                match (top_assign(t, itk))
+                {
+                    Some(ia) : facts_of(t, itk, ia + 1, Vec::len(itk)).assigns,
+                    None     : true,
+                }
+            }
+            else
+            {
+                fi.assigns
+            };
+            bad_b = stores;
+        }
+        else if (ik == PK_SET)
+        {
+            match (top_assign(t, itk))
+            {
+                Some(ia) :
+                {
+                    if (ia == 1 && still_name(tx(t, &itk[0]), ltypes, twice, addressed, types, arrays) && !fi.mem)
+                    {
+                        bad_b = false;
+                    }
+                },
+                None     : {},
+            }
+        }
+    }
+    // Tier C: still declarations only.
+    bool bad_c = true;
+    if (ik == PK_DECL)
+    {
+        bad_c = false;
+    }
+    else if (ik == PK_DECL_INIT)
+    {
+        match (top_assign(t, itk))
+        {
+            Some(ia) :
+            {
+                if (token_tier(t, itk, ia + 1, Vec::len(itk) - 1, ltypes, twice, addressed, types, arrays) == b'A')
+                {
+                    bad_c = false;
+                }
+            },
+            None     : {},
+        }
+    }
+    Past { .label = false, .bad_b = bad_b, .bad_c = bad_c }
+}
+
+fn past_index(ref<Work, exclusive> w, usize i, ref<Past, shared> pa, bool add)
+{
+    i64 d = if (add) { 1 } else { -1 };
+    if (pa.label)
+    {
+        bit_add(&mut w.labels, i, d);
+    }
+    if (pa.bad_b)
+    {
+        bit_add(&mut w.bad_b, i, d);
+    }
+    if (pa.bad_c)
+    {
+        bit_add(&mut w.bad_c, i, d);
+    }
+}
+
+fn index_add(ref<HashMap<String, Vec<usize>>, exclusive> m, StringView name, usize i)
+{
+    match (HashMap::get_mut(m, name))
+    {
+        Some(v) :
+        {
+            // Kept in order: an index is added at its place (most come last).
+            usize n = Vec::len(v);
+            if (n == 0 || v[n - 1] <= i)
+            {
+                Vec::push(v, i);
+                return;
+            }
+            usize a = 0;
+            usize b = n;
+            while (a < b)
+            {
+                usize mid = (a + b) / 2;
+                if (v[mid] <= i)
+                {
+                    a = mid + 1;
+                }
+                else
+                {
+                    b = mid;
+                }
+            }
+            Vec::insert(v, a, i);
+            return;
+        },
+        None    : {},
+    }
+    Vec<usize> v = Vec::new();
+    Vec::push(&mut v, i);
+    HashMap::insert(m, String::copy(name), v);
+}
+
+fn index_remove(ref<HashMap<String, Vec<usize>>, exclusive> m, StringView name, usize i)
+{
+    match (HashMap::get_mut(m, name))
+    {
+        Some(v) :
+        {
+            // The first entry not below `i`.
+            usize a = 0;
+            usize b = Vec::len(v);
+            while (a < b)
+            {
+                usize mid = (a + b) / 2;
+                if (v[mid] < i)
+                {
+                    a = mid + 1;
+                }
+                else
+                {
+                    b = mid;
+                }
+            }
+            if (a < Vec::len(v) && v[a] == i)
+            {
+                _ = Vec::remove(v, a);
+            }
+        },
+        None    : {},
+    }
+}
+
+// The entries of `name` in `m` strictly between `lo` and `hi`, of nodes not
+// gone: how many, and the last one.
+fn index_count(ref<HashMap<String, Vec<usize>>, shared> m, StringView name, usize lo, usize hi, ref<Vec<bool>, shared> gone) : usize
+{
+    match (HashMap::get(m, name))
+    {
+        Some(v) :
+        {
+            // The first entry above `lo`.
+            usize a = 0;
+            usize b = Vec::len(v);
+            while (a < b)
+            {
+                usize mid = (a + b) / 2;
+                if (v[mid] <= lo)
+                {
+                    a = mid + 1;
+                }
+                else
+                {
+                    b = mid;
+                }
+            }
+            usize c = 0;
+            for (usize q = a; q < Vec::len(v); q += 1)
+            {
+                if (v[q] >= hi)
+                {
+                    break;
+                }
+                if (!gone[v[q]])
+                {
+                    c += 1;
+                }
+            }
+            c
+        },
+        None    : 0,
+    }
+}
+
+fn index_first(ref<HashMap<String, Vec<usize>>, shared> m, StringView name, usize lo, usize hi, ref<Vec<bool>, shared> gone) : Option<usize>
+{
+    match (HashMap::get(m, name))
+    {
+        Some(v) :
+        {
+            usize a = 0;
+            usize b = Vec::len(v);
+            while (a < b)
+            {
+                usize mid = (a + b) / 2;
+                if (v[mid] <= lo)
+                {
+                    a = mid + 1;
+                }
+                else
+                {
+                    b = mid;
+                }
+            }
+            for (usize q = a; q < Vec::len(v); q += 1)
+            {
+                if (v[q] >= hi)
+                {
+                    break;
+                }
+                if (!gone[v[q]])
+                {
+                    return Some(v[q]);
+                }
+            }
+            None
+        },
+        None    : None,
+    }
+}
+
+fn opens(StringView t) : bool
+{
+    StringView::ends_with(t, "{")
+}
+
+fn closes(StringView t) : bool
+{
+    StringView::starts_with(t, "}")
+}
+
+// The declared name of a declaration's text and where its type ends, if it
+// is one of a plain local (not an array, no tag).
+struct Decl
+{
+    String name;
+    String ty;
+    bool init;
+}
+
+fn decl_of(StringView t, u8 kind, ref<Vec<Tok>, shared> toks) : Option<Decl>
+{
+    if (kind != PK_DECL && kind != PK_DECL_INIT && kind != PK_DECL_CALL)
+    {
+        return None;
+    }
+    if (StringView::starts_with(t, "/*"))
+    {
+        return None;
+    }
+    Option<usize> eq = top_assign(t, toks);
+    usize end = match (eq)
+    {
+        Some(e) : e,
+        None    : if (Vec::len(toks) > 0) { Vec::len(toks) - 1 } else { return None; },
+    };
+    if (end == 0)
+    {
+        return None;
+    }
+    usize q = end - 1;
+    if (toks[q].op == OP_RB)
+    {
+        return None;
+    }
+    if (q < 1 || toks[q].k != TK_ID)
+    {
+        return None;
+    }
+    StringView ty = StringView::trim(&t[0..widen<usize>(toks[q].s)]);
+    Some(Decl { .name = String::copy(tx(t, &toks[q])), .ty = String::copy(ty), .init = Option::is_some(&eq) })
+}
+
+// The parameters' C types, from the function's signature `sig`.
+fn param_types(StringView sig, ref<HashMap<String, String>, exclusive> types)
+{
+    Option<usize> open = StringView::find(sig, "(");
+    usize o = match (open)
+    {
+        Some(k) : k,
+        None    : return,
+    };
+    slice<u8, shared> b = StringView::as_bytes(sig);
+    usize n = slice_len(b);
+    usize close = n;
+    while (close > o && b[close - 1] != b')')
+    {
+        close -= 1;
+    }
+    if (close <= o + 1)
+    {
+        return;
+    }
+    usize i = o + 1;
+    usize start = i;
+    i32 d = 0;
+    while (i <= close - 1)
+    {
+        u8 c = if (i < close - 1) { b[i] } else { b',' };
+        if (c == b'(' || c == b'[')
+        {
+            d += 1;
+        }
+        else if (c == b')' || c == b']')
+        {
+            d -= 1;
+        }
+        if (c == b',' && d == 0)
+        {
+            StringView part = StringView::trim(&sig[start..i]);
+            slice<u8, shared> pb = StringView::as_bytes(part);
+            usize m = slice_len(pb);
+            usize e = m;
+            while (e > 0 && idb(pb[e - 1]))
+            {
+                e -= 1;
+            }
+            if (e > 0 && e < m)
+            {
+                String nm = String::copy(&part[e..m]);
+                String ty = String::copy(StringView::trim(&part[0..e]));
+                HashMap::insert(types, nm, ty);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+// The fold over one body (`src`, the body's statements after every other
+// pass); `vals` its values, `sig` its signature, `types` the program's type
+// definitions, `arrays` their array test's memory, `tiers` the tiers on. `None` where
+// nothing was folded.
+export fn fold_temps_nodes(
+    ref<PBuf, shared> src,
+    ref<VPool, shared> vals,
+    StringView sig,
+    ref<String, shared> types,
+    ref<HashMap<String, bool>, exclusive> arrays,
+    u8 tiers,
+    ref<FoldStats, exclusive> st,
+) : Option<PBuf>
+{
+    usize n = pbuf_count(src);
+    if (tiers == 0 || n == 0)
+    {
+        return None;
+    }
+    // A body with no declaration that has an initialiser has nothing to fold.
+    bool any = false;
+    for (usize i = 0; i < n; i += 1)
+    {
+        u8 k = pbuf_kind(src, i);
+        if (k == PK_DECL_INIT || k == PK_DECL_CALL)
+        {
+            any = true;
+            break;
+        }
+    }
+    if (!any)
+    {
+        return None;
+    }
+    usize before = st.folded;
+    Work w = Work {
+        .text = Vec::new(),
+        .ind = Vec::new(),
+        .kind = Vec::new(),
+        .gone = Vec::filled(n, false),
+        .changed = Vec::filled(n, false),
+        .depth = Vec::filled(n, 0),
+        .end = Vec::filled(n, n),
+        .facts = Vec::new(),
+        .toks = Vec::new(),
+        .reads = HashMap::new(),
+        .calls_of = HashMap::new(),
+        .decls_of = HashMap::new(),
+        .writes_of = HashMap::new(),
+        .labels = Vec::filled(n + 1, 0),
+        .bad_b = Vec::filled(n + 1, 0),
+        .bad_c = Vec::filled(n + 1, 0),
+    };
+    usize d = 0;
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut w.text, String::copy(pbuf_view(src, i)));
+        Vec::push(&mut w.ind, pbuf_ind(src, i));
+        Vec::push(&mut w.kind, pbuf_kind(src, i));
+        if (closes(&w.text[i]) && d > 0)
+        {
+            d -= 1;
+        }
+        w.depth[i] = d;
+        if (opens(&w.text[i]))
+        {
+            d += 1;
+        }
+    }
+    // Each node's block's end: a stack of the nodes whose end is not met,
+    // their depths never falling from bottom to top.
+    Vec<usize> open = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        while (Vec::len(&open) > 0 && w.depth[open[Vec::len(&open) - 1]] > w.depth[i])
+        {
+            usize top = Option::unwrap(Vec::pop(&mut open));
+            w.end[top] = i;
+        }
+        Vec::push(&mut open, i);
+    }
+    // Each node's facts, and the names' index.
+    for (usize i = 0; i < n; i += 1)
+    {
+        StringView ti = pbuf_view(src, i);
+        Vec<Tok> toks = lex(ti);
+        Facts f = facts_of(ti, &toks, 0, Vec::len(&toks));
+        foreach (q in &f.name_at)
+        {
+            index_add(&mut w.reads, tx(ti, &toks[*q]), i);
+        }
+        foreach (q in &f.called)
+        {
+            index_add(&mut w.calls_of, tx(ti, &toks[*q]), i);
+        }
+        foreach (r in &f.written)
+        {
+            index_add(&mut w.writes_of, r, i);
+        }
+        Vec::push(&mut w.facts, f);
+        Vec::push(&mut w.toks, toks);
+    }
+    // The locals: their C types (`None` where one name is declared with two
+    // types), and those under `&` anywhere.
+    HashMap<String, String> ltypes = HashMap::new();
+    param_types(sig, &mut ltypes);
+    HashSet<String> twice = HashSet::new();
+    HashSet<String> addressed = HashSet::new();
+    Vec<Option<Decl>> decls = Vec::new();
+    Vec<Past> pasts = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        StringView t = &w.text[i];
+        foreach (a in &w.facts[i].addr)
+        {
+            HashSet::insert(&mut addressed, String::clone(a));
+        }
+        Option<Decl> dc = decl_of(t, w.kind[i], &w.toks[i]);
+        match (&dc)
+        {
+            Some(x) :
+            {
+                index_add(&mut w.decls_of, &x.name, i);
+                u8 seen = match (HashMap::get(&ltypes, &x.name))
+                {
+                    Some(old) : if (*old != x.ty) { 2 } else { 1 },
+                    None      : 0,
+                };
+                if (seen == 0)
+                {
+                    HashMap::insert(&mut ltypes, String::clone(&x.name), String::clone(&x.ty));
+                }
+                else if (seen == 2)
+                {
+                    HashSet::insert(&mut twice, String::clone(&x.name));
+                }
+            },
+            None    :
+            {
+                if (w.kind[i] == PK_DECL && StringView::ends_with(t, "];"))
+                {
+                    Vec<Tok> toks = lex(t);
+                    for (usize q = 0; q + 1 < Vec::len(&toks); q += 1)
+                    {
+                        if (toks[q].k == TK_ID && toks[q + 1].op == OP_LB)
+                        {
+                            HashSet::insert(&mut addressed, String::copy(tx(t, &toks[q])));
+                            break;
+                        }
+                    }
+                }
+            },
+        }
+        Vec::push(&mut decls, dc);
+    }
+    for (usize i = 0; i < n; i += 1)
+    {
+        Past pa = past_of(&w.text[i], w.kind[i], &w.facts[i], &w.toks[i], &ltypes, &twice, &addressed, types, arrays);
+        past_index(&mut w, i, &pa, true);
+        Vec::push(&mut pasts, pa);
+    }
+    for (usize k = 0; k < n; k += 1)
+    {
+        if (w.gone[k] || (w.kind[k] != PK_DECL_INIT && w.kind[k] != PK_DECL_CALL))
+        {
+            continue;
+        }
+        Decl dc = match (&decls[k])
+        {
+            Some(x) : Decl { .name = String::clone(&x.name), .ty = String::clone(&x.ty), .init = x.init },
+            None    : continue,
+        };
+        if (!dc.init)
+        {
+            continue;
+        }
+        if (try_fold(&mut w, &mut pasts, k, &dc, vals, &ltypes, &twice, &addressed, types, arrays, tiers, st))
+        {
+            // The reader may be a declaration this loop comes to.
+            continue;
+        }
+    }
+    if (st.folded == before)
+    {
+        return None;
+    }
+    PBuf res = pbuf_like(src);
+    for (usize i = 0; i < n; i += 1)
+    {
+        if (w.gone[i])
+        {
+            continue;
+        }
+        if (w.changed[i])
+        {
+            pbuf_push(&mut res, w.ind[i], &w.text[i]);
+        }
+        else
+        {
+            pbuf_copy(&mut res, src, i);
+        }
+    }
+    Some(res)
+}
+
+fn still_name(
+    StringView nm,
+    ref<HashMap<String, String>, shared> ltypes,
+    ref<HashSet<String>, shared> twice,
+    ref<HashSet<String>, shared> addressed,
+    ref<String, shared> types,
+    ref<HashMap<String, bool>, exclusive> arrays,
+) : bool
+{
+    if (HashSet::contains(addressed, nm) || HashSet::contains(twice, nm))
+    {
+        return false;
+    }
+    // The type's class is asked here, when the name is asked of, and not for
+    // every local ahead: `has_array` remembers a struct not yet defined as
+    // holding an array, so asking earlier would change later answers.
+    match (HashMap::get(ltypes, nm))
+    {
+        Some(ty) :
+        {
+            u8 c = type_class(ty, types, arrays);
+            c == b's' || c == b'p' || c == b'a'
+        },
+        None     : false,
+    }
+}
+
+fn upper_name(StringView s) : bool
+{
+    foreach (c in StringView::as_bytes(s))
+    {
+        if (*c >= b'a' && *c <= b'z')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The tier of the expression `toks[a..b)` of `t` by its tokens: 0 never
+// folded, `b'A'`, `b'B'`, `b'C'`.
+fn token_tier(
+    StringView t,
+    ref<Vec<Tok>, shared> toks,
+    usize a,
+    usize b,
+    ref<HashMap<String, String>, shared> ltypes,
+    ref<HashSet<String>, shared> twice,
+    ref<HashSet<String>, shared> addressed,
+    ref<String, shared> types,
+    ref<HashMap<String, bool>, exclusive> arrays,
+) : u8
+{
+    Facts f = facts_of(t, toks, a, b);
+    if (f.assigns)
+    {
+        return 0;
+    }
+    for (usize q = a; q + 1 < b; q += 1)
+    {
+        if (toks[q].op == OP_LB && toks[q + 1].op == OP_RB)
+        {
+            return 0;
+        }
+    }
+    if (a < b && toks[a].op == OP_LC)
+    {
+        return 0;
+    }
+    if (Vec::len(&f.calls) > 0 || f.stmt_expr || f.div)
+    {
+        return b'C';
+    }
+    if (f.mem)
+    {
+        return b'B';
+    }
+    foreach (q in &f.name_at)
+    {
+        StringView nm = tx(t, &toks[*q]);
+        if (!still_name(nm, ltypes, twice, addressed, types, arrays) && !upper_name(nm))
+        {
+            return b'B';
+        }
+    }
+    b'A'
+}
+
+// The tier the value says (0: it says nothing: no value, or a raw part).
+fn value_tier(ref<VPool, shared> vals, StringView e) : u8
+{
+    u32 id = vfind(vals, e);
+    if (id == 0)
+    {
+        return 0;
+    }
+    VNode nd = vnode(vals, id);
+    if ((nd.flags & VF_RAW) != 0)
+    {
+        return 0;
+    }
+    if ((nd.flags & (VF_CALL | VF_FAULT | VF_SIDE)) != 0)
+    {
+        return b'C';
+    }
+    if ((nd.flags & VF_MEM) != 0)
+    {
+        return b'B';
+    }
+    b'A'
+}
+
+// The statements a value may be folded into. Not a conditional jump
+// (`if (!c) break;`, a loop's exit test among them): with the comparison
+// written inside it Clang laid a counted loop out with one more jump a pass
+// (a loop of 50 million calls, 475M instructions to 525M); the condition
+// keeps its name, and its own operands are folded into its declaration.
+fn reader_kind(u8 k) : bool
+{
+    k == PK_DECL_INIT || k == PK_DECL_CALL || k == PK_SET || k == PK_SET_CALL || k == PK_CALL || k == PK_RETURN
+        || k == PK_IF || k == PK_ELSE_IF || k == PK_IF_STMT
+}
+
+fn is_label_text(StringView t) : bool
+{
+    if (StringView::starts_with(t, "case ") || StringView::starts_with(t, "default"))
+    {
+        return true;
+    }
+    slice<u8, shared> b = StringView::as_bytes(t);
+    usize n = slice_len(b);
+    usize i = 0;
+    while (i < n && idb(b[i]))
+    {
+        i += 1;
+    }
+    while (i < n && b[i] == b' ')
+    {
+        i += 1;
+    }
+    i > 0 && i < n && b[i] == b':' && !(i + 1 < n && b[i + 1] == b':')
+}
+
+fn try_fold(
+    ref<Work, exclusive> w,
+    ref<Vec<Past>, exclusive> pasts,
+    usize k,
+    ref<Decl, shared> dc,
+    ref<VPool, shared> vals,
+    ref<HashMap<String, String>, shared> ltypes,
+    ref<HashSet<String>, shared> twice,
+    ref<HashSet<String>, shared> addressed,
+    ref<String, shared> types,
+    ref<HashMap<String, bool>, exclusive> arrays,
+    u8 tiers,
+    ref<FoldStats, exclusive> st,
+) : bool
+{
+    usize n = Vec::len(&w.text);
+    String dt = String::clone(&w.text[k]);
+    Vec<Tok> toks = lex(&dt);
+    usize nt = Vec::len(&toks);
+    if (nt < 3 || toks[nt - 1].op != OP_SEMI)
+    {
+        return false;
+    }
+    usize eq = match (top_assign(&dt, &toks))
+    {
+        Some(e) : e,
+        None    : return false,
+    };
+    StringView nm = &dc.name;
+    // The scope: to the end of the block (the block's own `}` stands at a
+    // lower depth; a `}` or `} else {` at the declaration's belongs to an
+    // inner block and does not end it).
+    usize d0 = w.depth[k];
+    usize end = w.end[k];
+    if (index_count(&w.reads, nm, k, end, &w.gone) != 1 || index_count(&w.calls_of, nm, k, end, &w.gone) != 0
+        || index_count(&w.decls_of, nm, k, end, &w.gone) != 0)
+    {
+        return false;
+    }
+    usize j = match (index_first(&w.reads, nm, k, end, &w.gone))
+    {
+        Some(i) : i,
+        None    : return false,
+    };
+    usize jq = 0;
+    for (usize q = 0; q < Vec::len(&w.facts[j].name_at); q += 1)
+    {
+        usize at = w.facts[j].name_at[q];
+        if (tx(&w.text[j], &w.toks[j][at]) == nm)
+        {
+            jq = at;
+        }
+    }
+    if (w.depth[j] != d0)
+    {
+        return false;
+    }
+    u8 tt = token_tier(&dt, &toks, eq + 1, nt - 1, ltypes, twice, addressed, types, arrays);
+    if (tt == 0)
+    {
+        return false;
+    }
+    StringView e_full = StringView::trim(&dt[widen<usize>(toks[eq + 1].s)..widen<usize>(toks[nt - 1].s)]);
+    u8 vt = value_tier(vals, e_full);
+    // The stricter of the two (C over B over A).
+    u8 tier = if (vt > tt) { vt } else { tt };
+    u8 bit = if (tier == b'A') { FT_A } else if (tier == b'B') { FT_B } else { FT_C };
+    if ((tiers & bit) == 0)
+    {
+        return false;
+    }
+    String jt0 = String::clone(&w.text[j]);
+    StringView jtext = &jt0;
+    u8 jk = w.kind[j];
+    Vec<Tok> jt = lex(jtext);
+    Facts jf = facts_of(jtext, &jt, 0, Vec::len(&jt));
+    bool raw_ok = jk == PK_RAW && tier == b'A';
+    if (raw_ok)
+    {
+        foreach (q in &jt)
+        {
+            StringView s = tx(jtext, q);
+            if (s == "for" || s == "while" || s == "do" || s == "goto" || s == "case" || s == "default" || s == "switch")
+            {
+                raw_ok = false;
+            }
+        }
+    }
+    if (!reader_kind(jk) && !raw_ok)
+    {
+        return false;
+    }
+    if (StringView::starts_with(jtext, "/*"))
+    {
+        return false;
+    }
+    if (vhas(&jf.written, nm) || vhas(&jf.addr, nm) || (jq > 0 && tx(jtext, &jt[jq - 1]) == "sizeof"))
+    {
+        return false;
+    }
+    Option<usize> jeq = if (jk == PK_SET || jk == PK_SET_CALL || jk == PK_DECL_INIT || jk == PK_DECL_CALL) { top_assign(jtext, &jt) } else { None };
+    match (jeq)
+    {
+        Some(e) :
+        {
+            if (jq < e)
+            {
+                return false;
+            }
+        },
+        None    : {},
+    }
+    StringView nxt = if (jq + 1 < Vec::len(&jt)) { tx(jtext, &jt[jq + 1]) } else { "" };
+    if (tier == b'C' && (nxt == "." || nxt == "[" || nxt == "->"))
+    {
+        return false;
+    }
+    Facts ef = facts_of(&dt, &toks, eq + 1, nt - 1);
+    // Between the declaration and the reader: no label; for A no write of a
+    // name E reads; for B, no node it may not pass and no such write; for C,
+    // only still declarations.
+    if (bit_any(&w.labels, k, j))
+    {
+        return false;
+    }
+    if (tier == b'B' && bit_any(&w.bad_b, k, j))
+    {
+        return false;
+    }
+    if (tier == b'C' && bit_any(&w.bad_c, k, j))
+    {
+        return false;
+    }
+    if (tier == b'A' || tier == b'B')
+    {
+        foreach (q in &ef.name_at)
+        {
+            if (index_count(&w.writes_of, tx(&dt, &toks[*q]), k, j, &w.gone) != 0)
+            {
+                return false;
+            }
+        }
+    }
+    // The reader itself.
+    String own = match (jeq)
+    {
+        Some(e) : if ((jk == PK_SET || jk == PK_SET_CALL) && e == 1) { String::copy(tx(jtext, &jt[0])) } else { String::new() },
+        None    : String::new(),
+    };
+    if (tier == b'A' || tier == b'B')
+    {
+        foreach (q in &ef.name_at)
+        {
+            StringView r = tx(&dt, &toks[*q]);
+            if (vhas(&jf.written, r) && r != own)
+            {
+                return false;
+            }
+        }
+    }
+    if (tier == b'B')
+    {
+        usize writers = 0;
+        bool init_call = false;
+        foreach (cq in &jf.calls)
+        {
+            StringView c = tx(jtext, &jt[*cq]);
+            if (!no_write(c))
+            {
+                writers += 1;
+                if (c == "cb_init")
+                {
+                    init_call = true;
+                }
+            }
+        }
+        bool callee_ok = (jk == PK_CALL || jk == PK_DECL_CALL || jk == PK_SET_CALL) && writers == 1 && !init_call;
+        if (writers > 0 && !callee_ok)
+        {
+            return false;
+        }
+        if (jf.assigns && jk != PK_SET && jk != PK_SET_CALL && jk != PK_DECL_INIT && jk != PK_DECL_CALL)
+        {
+            return false;
+        }
+    }
+    if (tier == b'C')
+    {
+        usize writers = 0;
+        bool program = false;
+        foreach (cq in &jf.calls)
+        {
+            StringView c = tx(jtext, &jt[*cq]);
+            if (!no_write(c))
+            {
+                writers += 1;
+                program = StringView::starts_with(c, "f_");
+            }
+        }
+        if (writers > 0 && !((jk == PK_CALL || jk == PK_DECL_CALL || jk == PK_SET_CALL) && writers == 1 && program))
+        {
+            return false;
+        }
+        if (jf.mem || jf.stmt_expr)
+        {
+            return false;
+        }
+        for (usize q = 0; q < Vec::len(&jf.name_at); q += 1)
+        {
+            StringView s = tx(jtext, &jt[jf.name_at[q]]);
+            if (s == nm)
+            {
+                continue;
+            }
+            match (jeq)
+            {
+                Some(e) :
+                {
+                    if (jf.name_at[q] < e)
+                    {
+                        continue;
+                    }
+                },
+                None    : {},
+            }
+            if (!still_name(s, ltypes, twice, addressed, types, arrays) && !upper_name(s))
+            {
+                return false;
+            }
+        }
+        match (jeq)
+        {
+            Some(e) :
+            {
+                if (jk == PK_SET || jk == PK_SET_CALL)
+                {
+                    for (usize q = 0; q < e; q += 1)
+                    {
+                        if (!(jt[q].k == TK_ID || jt[q].op == OP_DOT))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            },
+            None    : {},
+        }
+        // Not inside a runtime entry's or a builtin's arguments.
+        i32 dd = 0;
+        usize r = jq;
+        while (r > 0)
+        {
+            r -= 1;
+            StringView s = tx(jtext, &jt[r]);
+            if (s == ")")
+            {
+                dd += 1;
+            }
+            else if (s == "(")
+            {
+                if (dd == 0)
+                {
+                    if (r > 0 && jt[r - 1].k == TK_ID)
+                    {
+                        StringView f = tx(jtext, &jt[r - 1]);
+                        if (!StringView::starts_with(f, "f_") && !not_call(f))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    dd -= 1;
+                }
+            }
+        }
+    }
+    // The text that goes in.
+    Vec<Tok> et = Vec::new();
+    for (usize q = eq + 1; q < nt - 1; q += 1)
+    {
+        Vec::push(&mut et, Tok { .s = toks[q].s - toks[eq + 1].s, .e = toks[q].e - toks[eq + 1].s, .op = toks[q].op, .k = toks[q].k });
+    }
+    String e_text = String::copy(&dt[widen<usize>(toks[eq + 1].s)..widen<usize>(toks[nt - 1].s)]);
+    String::truncate(&mut e_text, StringView::len(StringView::trim_end(&e_text)));
+    StringView ev = &e_text;
+    u8 cls = type_class(&dc.ty, types, arrays);
+    bool same = cls == b'a' || cls == b'x';
+    usize ne = Vec::len(&et);
+    if (!same && ne == 1 && et[0].k == TK_ID)
+    {
+        match (HashMap::get(ltypes, tx(ev, &et[0])))
+        {
+            Some(t) : same = *t == dc.ty && !HashSet::contains(twice, tx(ev, &et[0])),
+            None    : {},
+        }
+    }
+    String cast_open = sprintf("((%s)", &dc.ty);
+    if (!same && StringView::starts_with(ev, &cast_open) && matching(ev, &et, 0, ne) == ne - 1)
+    {
+        same = true;
+    }
+    if (!same && StringView::starts_with(ev, &sprintf("({ %s _r;", &dc.ty)) && StringView::ends_with(ev, " _r; })"))
+    {
+        same = true;
+    }
+    bool atomic = ne == 1 || (et[0].op == OP_LP && matching(ev, &et, 0, ne) == ne - 1) || exact_call(ev);
+    if (!same && cls != b's' && cls != b'p')
+    {
+        return false;
+    }
+    String put = if (!same)
+    {
+        if (atomic) { sprintf("((%s)%s)", &dc.ty, ev) } else { sprintf("((%s)(%s))", &dc.ty, ev) }
+    }
+    else if (!atomic)
+    {
+        StringView prev = if (jq > 0) { tx(jtext, &jt[jq - 1]) } else { "" };
+        bool free = (prev == "(" || prev == "," || prev == "=" || prev == "return" || prev == "{" || prev == "")
+            && (nxt == ")" || nxt == "," || nxt == ";" || nxt == "}" || nxt == "");
+        if (prev == "(" && jq >= 2 && jt[jq - 2].op == OP_RP)
+        {
+            free = free && nxt == ")";
+        }
+        if (free) { String::copy(ev) } else { sprintf("(%s)", ev) }
+    }
+    else
+    {
+        String::copy(ev)
+    };
+    usize qs = widen<usize>(jt[jq].s);
+    usize qe = widen<usize>(jt[jq].e);
+    String nj = String::new();
+    String::append(&mut nj, &jtext[0..qs]);
+    String::append(&mut nj, &put);
+    String::append(&mut nj, &jtext[qe..StringView::len(jtext)]);
+    // The reader's kind as its new text reads (`proto::classify`).
+    PNode cn = classify(&nj);
+    w.kind[j] = cn.kind;
+    // The reader's facts and its entries in the names' index, again.
+    Vec<Tok> nt2 = lex(&nj);
+    Facts nf = facts_of(&nj, &nt2, 0, Vec::len(&nt2));
+    Vec<String> old_r = Vec::new();
+    for (usize q = 0; q < Vec::len(&w.facts[j].name_at); q += 1)
+    {
+        Vec::push(&mut old_r, String::copy(tx(&w.text[j], &w.toks[j][w.facts[j].name_at[q]])));
+    }
+    Vec<String> old_c = Vec::new();
+    for (usize q = 0; q < Vec::len(&w.facts[j].called); q += 1)
+    {
+        Vec::push(&mut old_c, String::copy(tx(&w.text[j], &w.toks[j][w.facts[j].called[q]])));
+    }
+    foreach (r in &old_r)
+    {
+        index_remove(&mut w.reads, r, j);
+    }
+    foreach (c in &old_c)
+    {
+        index_remove(&mut w.calls_of, c, j);
+    }
+    foreach (q in &nf.name_at)
+    {
+        index_add(&mut w.reads, tx(&nj, &nt2[*q]), j);
+    }
+    foreach (q in &nf.called)
+    {
+        index_add(&mut w.calls_of, tx(&nj, &nt2[*q]), j);
+    }
+    Vec<String> old_w = Vec::new();
+    foreach (r in &w.facts[j].written)
+    {
+        Vec::push(&mut old_w, String::clone(r));
+    }
+    foreach (r in &old_w)
+    {
+        index_remove(&mut w.writes_of, r, j);
+    }
+    foreach (r in &nf.written)
+    {
+        index_add(&mut w.writes_of, r, j);
+    }
+    Past old_p = Past { .label = pasts[j].label, .bad_b = pasts[j].bad_b, .bad_c = pasts[j].bad_c };
+    past_index(w, j, &old_p, false);
+    Past new_p = past_of(&nj, cn.kind, &nf, &nt2, ltypes, twice, addressed, types, arrays);
+    past_index(w, j, &new_p, true);
+    pasts[j] = new_p;
+    w.facts[j] = nf;
+    w.toks[j] = nt2;
+    w.text[j] = nj;
+    w.changed[j] = true;
+    w.gone[k] = true;
+    Past gone_p = Past { .label = pasts[k].label, .bad_b = pasts[k].bad_b, .bad_c = pasts[k].bad_c };
+    past_index(w, k, &gone_p, false);
+    st.folded += 1;
+    if (tier == b'A')
+    {
+        st.a += 1;
+    }
+    else if (tier == b'B')
+    {
+        st.b += 1;
+    }
+    else
+    {
+        st.c += 1;
+    }
+    true
+}
